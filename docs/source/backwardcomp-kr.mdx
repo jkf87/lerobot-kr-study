@@ -1,0 +1,150 @@
+# 하위 호환성
+
+## 정책 정규화 마이그레이션 (PR #1452)
+
+**중대한 변경**: LeRobot 정책은 더 이상 가중치에 내장된 정규화 레이어를 가지고 있지 않습니다. 정규화는 이제 외부 `PolicyProcessorPipeline` 구성 요소에 의해 처리됩니다.
+
+### 무엇이 변경되었나요?
+
+|                            | PR #1452 이전                                    | PR #1452 이후                                                |\n| -------------------------- | ------------------------------------------------ | ------------------------------------------------------------ |
+| **정규화 위치**            | 모델 가중치에 내장(`normalize_inputs.*`)         | 외부 `PolicyProcessorPipeline` 구성 요소                     |
+| **모델 상태 딕셔너리**     | 정규화 통계 포함                                 | **깨끗한 가중치만** - 정규화 매개변수 없음                   |
+| **사용법**                 | `policy(batch)`가 모든 것을 처리                 | `preprocessor(batch)` → `policy(...)` → `postprocessor(...)` |
+
+### 기존 모델에 미치는 영향
+
+- PR #1452 **이전에** 학습된 모델은 가중치에 정규화가 내장되어 있습니다
+- 이러한 모델은 새로운 `PolicyProcessorPipeline` 시스템과 함께 작동하려면 마이그레이션이 필요합니다
+- 마이그레이션은 정규화 통계를 추출하고 별도의 프로세서 파이프라인을 생성합니다
+
+### 이전 모델 마이그레이션
+
+마이그레이션 스크립트를 사용하여 내장된 정규화를 가진 모델을 변환합니다:
+
+```shell
+python src/lerobot/processor/migrate_policy_normalization.py \
+    --pretrained-path lerobot/act_aloha_sim_transfer_cube_human \
+    --push-to-hub \
+    --branch migrated
+```
+
+스크립트는:
+
+1. 모델 가중치에서 정규화 통계를 **추출**합니다
+2. 외부 전처리기 및 후처리기 파이프라인을 **생성**합니다
+3. 모델 가중치에서 정규화 레이어를 **제거**합니다
+4. 깨끗한 모델 + 프로세서 파이프라인을 **저장**합니다
+5. 자동 PR 생성과 함께 허브에 **푸시**합니다
+
+### 마이그레이션된 모델 사용
+
+```python
+# 새로운 사용 패턴 (마이그레이션 후)
+from lerobot.policies.factory import make_policy, make_pre_post_processors
+
+# 모델과 프로세서를 별도로 로드
+policy = make_policy(config, ds_meta=dataset.meta)
+preprocessor, postprocessor = make_pre_post_processors(
+    policy_cfg=config,
+    dataset_stats=dataset.meta.stats
+)
+
+# 파이프라인을 통해 데이터 처리
+processed_batch = preprocessor(raw_batch)
+action = policy.select_action(processed_batch)
+final_action = postprocessor(action)
+```
+
+## 하드웨어 API 재설계
+
+PR [#777](https://github.com/huggingface/lerobot/pull/777)은 LeRobot 보정을 개선하지만 **하위 호환되지 않습니다**. 다음은 변경 사항과 이 풀 리퀘스트 이전에 생성된 데이터셋을 계속 사용하는 방법에 대한 개요입니다.
+
+### 무엇이 변경되었나요?
+
+|                                   | PR #777 이전                                      | PR #777 이후                                                  |
+| --------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- |
+| **관절 범위**                     | 각도 `-180...180°`                                | **정규화된 범위** 관절: `–100...100` 그리퍼: `0...100`        |
+| **영점 위치 (SO100 / SO101)**     | 팔이 수평으로 완전히 펼쳐짐                       | **각 관절의 범위 중간에**                                      |
+| **경계 처리**                     | ±180° 랩어라운드를 감지하는 소프트웨어 안전장치  | 중간 범위 영점으로 인해 랩어라운드 로직이 필요 없음           |
+
+---
+
+### 기존 데이터셋에 미치는 영향
+
+- PR #777 **이전에** 생성된 기록된 궤적은 직접 로드하면 잘못 재생됩니다:
+  - 관절 각도가 오프셋되고 잘못 정규화됩니다.
+- 이전 데이터로 직접 파인튜닝되거나 학습된 모든 모델은 입력과 출력을 변환해야 합니다.
+
+### 이전 보정 시스템으로 만든 데이터셋 사용
+
+이전 보정으로 기록된 에피소드를 재생하기 위한 마이그레이션 예제 스크립트를 제공합니다: `examples/backward_compatibility/replay.py`.
+아래에서는 이전 보정 데이터셋을 작동하게 하기 위해 예제 스크립트에서 수행되는 수정 사항을 안내합니다.
+
+```diff
++   key = f\"{name.removeprefix('main_')}.pos\"
+    action[key] = action_array[i].item()
++   action[\"shoulder_lift.pos\"] = -(action[\"shoulder_lift.pos\"] - 90)
++   action[\"elbow_flex.pos\"] -= 90
+```
+
+이를 분석해 보겠습니다.
+새 코드베이스는 위치 관측값에 `.pos` 접미사를 사용하고 `main_` 접두사를 제거했습니다:
+
+<!-- prettier-ignore-start -->
+```python
+key = f"{name.removeprefix('main_')}.pos"
+```
+<!-- prettier-ignore-end -->
+
+`"shoulder_lift"`(id = 2)의 경우, 이전 보정/코드와 비교하여 0 위치가 -90도만큼 변경되고 방향이 반대가 됩니다.
+
+<!-- prettier-ignore-start -->
+```python
+action["shoulder_lift.pos"] = -(action["shoulder_lift.pos"] - 90)
+```
+<!-- prettier-ignore-end -->
+
+`"elbow_flex"`(id = 3)의 경우, 이전 보정/코드와 비교하여 0 위치가 -90도만큼 변경됩니다.
+
+<!-- prettier-ignore-start -->
+```python
+action["elbow_flex.pos"] -= 90
+```
+<!-- prettier-ignore-end -->
+
+각도 정규화를 사용하기 위해 `--robot.use_degrees` 옵션을 `true`로 설정합니다.
+
+```diff
+python examples/backward_compatibility/replay.py \
+    --robot.type=so101_follower \
+    --robot.port=/dev/tty.usbmodem5A460814411 \
+    --robot.id=blue \
++   --robot.use_degrees=true \
+    --dataset.repo_id=my_dataset_id \
+    --dataset.episode=0
+```
+
+### 이전 보정 시스템으로 학습된 정책 사용
+
+정책은 데이터셋과 동일한 형식(`torch.Tensors`)으로 액션을 출력합니다. 따라서 동일한 변환을 적용해야 합니다.
+
+이러한 변환을 찾기 위해 위 섹션을 사용하여 정책이 학습된 데이터셋의 에피소드를 재생해 보는 것을 권장합니다.
+그런 다음 추론 스크립트(여기서는 `record.py` 스크립트에 표시됨)에 동일한 변환을 추가합니다:
+
+```diff
+action_values = predict_action(
+    observation_frame,
+    policy,
+    get_safe_torch_device(policy.config.device),
+    policy.config.use_amp,
+    task=single_task,
+    robot_type=robot.robot_type,
+    )
+    action = {key: action_values[i].item() for i, key in enumerate(robot.action_features)}
+
++   action[\"shoulder_lift.pos\"] = -(action[\"shoulder_lift.pos\"] - 90)
++   action[\"elbow_flex.pos\"] -= 90
+    robot.send_action(action)
+```
+
+질문이 있거나 마이그레이션 문제가 발생하면 [Discord](https://discord.gg/s3KuuzsPFb)에서 자유롭게 문의하세요
